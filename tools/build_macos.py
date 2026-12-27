@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Build and check the macOS app and DMG (Apple Silicon, macOS 27 or later). Runs on a Mac only.
+
+The app contains a native launcher and the Windows game files of the base release (see release_base.py).
+The launcher downloads the Wine runtime that runs the game on its first start.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import plistlib
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+import zlib
+from pathlib import Path
+
+import build_windows
+import release_base
+from build_windows import REPO, run
+
+APP_NAME = "Legend Clover X Offline"
+BUNDLE_ID = "offline.legeclo.launcher"
+EXECUTABLE = "LegecloOffline"
+MIN_MACOS = "27.0"
+DMG_NAME = "legeclo-macos-arm64.dmg"
+
+# Must not be shipped: the hook would start this Windows launcher inside Wine.
+WINDOWS_LAUNCHER = "offline/LegecloOffline.exe"
+
+
+def source_version() -> str:
+    """Return the version in the Go source, which has to match the base release the data comes from."""
+    state_go = (REPO / "offline_core" / "state.go").read_text(encoding="utf-8")
+    m = re.search(r'ReleaseVersion\s*=\s*"([^"]+)"', state_go)
+    if not m:
+        raise RuntimeError("ReleaseVersion not found in offline_core/state.go")
+    if m.group(1) != release_base.BASE_VERSION:
+        raise RuntimeError(
+            f"The source is v{m.group(1)}, but tools/release_base.py still uses v{release_base.BASE_VERSION} as its "
+            "base. Update the version, size and SHA-256 there."
+        )
+    return m.group(1)
+
+
+def warn_if_hook_changed():
+    """The app ships the version.dll of the base release, so later changes to the hook would be missing."""
+    cmd = ["git", "-C", str(REPO), "diff", "--quiet", f"v{release_base.BASE_VERSION}", "--", "windows_hook", "hook_common"]
+    res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+    if res.returncode == 1:  # other codes mean that the tag is not available, as in a shallow clone
+        print(f"[mac] WARNING: the hook source differs from v{release_base.BASE_VERSION}; the app does not contain "
+              "these changes", flush=True)
+
+
+def build_launcher(out_bin: Path):
+    # Go's build cache does not track MACOSX_DEPLOYMENT_TARGET, so the target goes into the flags.
+    target = f"-mmacosx-version-min={MIN_MACOS}"
+    env = os.environ | {
+        "CGO_ENABLED": "1",
+        "GOOS": "darwin",
+        "GOARCH": "arm64",
+        "CGO_CFLAGS": f"-O2 {target} -ffile-prefix-map={REPO}=.",
+        "CGO_LDFLAGS": target,
+    }
+    out_bin.parent.mkdir(parents=True, exist_ok=True)
+    go_bin = build_windows._find_go_bin()
+    run([go_bin, "build", "-trimpath", "-ldflags=-s -w", "-o", out_bin, "./cmd/win_launcher"], cwd=REPO, env=env, timeout=600)
+
+
+def build_icns(game_exe: Path, out_icns: Path):
+    """Convert the game's own icon. Its largest image is 256 px, so there are no 512 px variants."""
+    names = {
+        16: ["icon_16x16"],
+        32: ["icon_16x16@2x", "icon_32x32"],
+        64: ["icon_32x32@2x"],
+        128: ["icon_128x128"],
+        256: ["icon_128x128@2x", "icon_256x256"],
+    }
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        ico = tmp / "game.ico"
+        build_windows._extract_group_icon_to_ico(game_exe, ico, group_id=103)
+        raw = ico.read_bytes()
+        iconset = tmp / "AppIcon.iconset"
+        iconset.mkdir()
+        for i in range(struct.unpack_from("<H", raw, 4)[0]):
+            entry = raw[6 + 16 * i : 22 + 16 * i]
+            size, offset = struct.unpack_from("<II", entry, 8)
+            single = tmp / "single.ico"
+            single.write_bytes(struct.pack("<HHH", 0, 1, 1) + entry[:12] + struct.pack("<I", 22) + raw[offset : offset + size])
+            for name in names.pop(entry[0] or 256, []):
+                cmd = ["/usr/bin/sips", "-s", "format", "png", str(single), "--out", str(iconset / f"{name}.png")]
+                subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=60, check=True)
+        if names:
+            raise RuntimeError(f"{game_exe.name} has no icon image of size {sorted(names)}")
+        run(["/usr/bin/iconutil", "-c", "icns", iconset, "-o", out_icns])
+
+
+def info_plist(version: str) -> dict:
+    return {
+        "CFBundleIdentifier": BUNDLE_ID,
+        "CFBundleName": APP_NAME,
+        "CFBundleDisplayName": APP_NAME,
+        "CFBundleExecutable": EXECUTABLE,
+        "CFBundleIconFile": "AppIcon",
+        "CFBundlePackageType": "APPL",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleShortVersionString": version,
+        "CFBundleVersion": version,
+        "CFBundleDevelopmentRegion": "en",
+        # System panels follow these; the launcher's own texts come from the console locales.
+        "CFBundleLocalizations": ["en", "ja", "zh-Hant", "zh-Hans"],
+        "LSMinimumSystemVersion": MIN_MACOS,
+        "LSArchitecturePriority": ["arm64"],
+        "LSApplicationCategoryType": "public.app-category.role-playing-games",
+        "NSHighResolutionCapable": True,
+        "NSPrincipalClass": "NSApplication",
+        # The launcher serves its own page on 127.0.0.1.
+        "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
+        # The embedded server writes the saves, so the system must not end the app without asking.
+        "NSSupportsAutomaticTermination": False,
+        "NSSupportsSuddenTermination": False,
+    }
+
+
+def build_app(app: Path, base_zip: Path, version: str):
+    contents = app / "Contents"
+    game = contents / "Resources" / "game"
+    if app.exists():
+        shutil.rmtree(app)
+    release_base.extract_game(base_zip, game, skip={WINDOWS_LAUNCHER, release_base.CORE_DATA_ENTRY})
+    release_base.write_core_data(base_zip, game / release_base.CORE_DATA_ENTRY)
+    build_launcher(contents / "MacOS" / EXECUTABLE)
+    build_icns(game / "legeclox_cl.exe", contents / "Resources" / "AppIcon.icns")
+    (contents / "Info.plist").write_bytes(plistlib.dumps(info_plist(version)))
+
+
+def sign(path: Path, identity: str | None):
+    """Sign ad hoc, or with a Developer ID and the options that notarization requires."""
+    options = ["--options", "runtime", "--timestamp"] if identity else []
+    run(["/usr/bin/codesign", "--force", "--sign", identity or "-", *options, path], timeout=600)
+
+
+def build_dmg(app: Path, dmg: Path):
+    dmg.unlink(missing_ok=True)
+    # A folder on the same volume lets APFS clone the app instead of copying it.
+    with tempfile.TemporaryDirectory(dir=app.parent, prefix=".dmg_") as staging:
+        os.chmod(staging, 0o755)  # becomes the root folder of the volume
+        run(["/bin/cp", "-Rc", app, staging])
+        os.symlink("/Applications", Path(staging) / "Applications")
+        create = ["/usr/sbin/diskutil", "image", "create", "from", "--format", "ULMO", "--volumeName", APP_NAME]
+        run([*create, staging, dmg], timeout=900)
+
+
+def _read_macho(data: bytes) -> tuple[bool, str, list[str]]:
+    """Return whether a Mach-O file is arm64, its minimum macOS version and the libraries it links."""
+    magic, cpu, _, _, ncmds = struct.unpack_from("<IIIII", data, 0)
+    if magic != 0xFEEDFACF:
+        raise RuntimeError(f"The launcher is not a thin 64-bit Mach-O file (magic 0x{magic:08x})")
+    minos, libs, off = "", [], 32
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", data, off)
+        if cmd == 0x32:  # LC_BUILD_VERSION
+            raw = struct.unpack_from("<I", data, off + 12)[0]
+            minos = f"{raw >> 16}.{(raw >> 8) & 0xFF}"
+        elif cmd & 0x7FFFFFFF in (0x0C, 0x18, 0x1F):  # LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB
+            name_at = off + struct.unpack_from("<I", data, off + 8)[0]
+            libs.append(data[name_at : off + size].split(b"\0", 1)[0].decode())
+        off += size
+    return cpu == 0x0100000C, minos, libs
+
+
+def _check(ok: bool, problem: str):
+    if not ok:
+        raise RuntimeError(f"DMG check failed: {problem}")
+
+
+def _check_app(app: Path, base_zip: Path, version: str) -> int:
+    verify = ["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)]
+    res = subprocess.run(verify, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300, check=False)
+    _check(res.returncode == 0, f"invalid signature: {res.stderr.strip()}")
+
+    plist_raw = (app / "Contents" / "Info.plist").read_bytes()
+    _check(plistlib.loads(plist_raw) == info_plist(version), "unexpected Info.plist")
+    _check((app / "Contents" / "Resources" / "AppIcon.icns").is_file(), "no icon")
+
+    launcher = (app / "Contents" / "MacOS" / EXECUTABLE).read_bytes()
+    is_arm64, minos, libs = _read_macho(launcher)
+    _check(is_arm64 and minos == MIN_MACOS, f"launcher built for arm64={is_arm64}, macOS {minos}")
+    foreign = [lib for lib in libs if not lib.startswith(("/System/Library/", "/usr/lib/"))]
+    _check(not foreign, f"launcher needs libraries a player does not have: {foreign}")
+    for label, data in (("launcher", launcher), ("Info.plist", plist_raw)):
+        for private in {str(REPO), str(Path.home())}:
+            _check(private.encode() not in data, f"{label} contains the local path {private}")
+
+    game = app / "Contents" / "Resources" / "game"
+    actual = {p.relative_to(game).as_posix(): p for p in game.rglob("*") if not p.is_dir()}
+    with zipfile.ZipFile(base_zip) as zf:
+        expected = {rel: info.CRC for rel, info in release_base.list_files(zf).items() if rel != WINDOWS_LAUNCHER}
+    _check(set(actual) == set(expected), f"game files differ: {sorted(set(actual) ^ set(expected))}")
+    for rel, path in actual.items():
+        if rel != release_base.CORE_DATA_ENTRY:
+            _check(zlib.crc32(path.read_bytes()) == expected[rel], f"modified game file {rel}")
+    with zipfile.ZipFile(actual[release_base.CORE_DATA_ENTRY]) as core:
+        _check(core.testzip() is None, "damaged core_data.zip")
+        for name, content in release_base.repo_locales().items():
+            _check(core.read(name) == content, f"outdated {name} in core_data.zip")
+    return len(actual)
+
+
+def check_dmg(dmg: Path, base_zip: Path, version: str):
+    """Mount the finished DMG and compare its content with the sources."""
+    with tempfile.TemporaryDirectory() as mnt:
+        attach = ["/usr/sbin/diskutil", "image", "attach", "--readOnly", "--nobrowse", "--mountPoint", mnt, str(dmg)]
+        subprocess.run(attach, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=120, check=True)
+        try:
+            root = Path(mnt)
+            names = {p.name for p in root.iterdir() if not p.name.startswith(".")}
+            _check(names == {f"{APP_NAME}.app", "Applications"}, f"unexpected content {sorted(names)}")
+            count = _check_app(root / f"{APP_NAME}.app", base_zip, version)
+        finally:
+            eject = ["/usr/sbin/diskutil", "eject", mnt]
+            subprocess.run(eject, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=120, check=False)
+    print(f"[mac] Checked {dmg.name}: signature, launcher, console texts and {count} game files are correct", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--app-only", action="store_true", help="stop after the .app, without building the DMG")
+    ap.add_argument("--sign-identity", metavar="NAME", help="Developer ID Application identity (default: ad-hoc signature)")
+    ap.add_argument("--notary-profile", metavar="NAME", help="send the DMG to Apple with this notarytool keychain profile")
+    args = ap.parse_args()
+    if sys.platform != "darwin":
+        ap.error("the macOS app can only be built on a Mac")
+    if args.notary_profile and (args.app_only or not args.sign_identity):
+        ap.error("--notary-profile needs --sign-identity and a DMG")
+
+    version = source_version()
+    warn_if_hook_changed()
+    base_zip = release_base.fetch_windows_zip()
+    app = REPO / "out" / f"macos_v{version}" / f"{APP_NAME}.app"
+    build_app(app, base_zip, version)
+    sign(app, args.sign_identity)
+    print(f"[mac] App ready: {app}", flush=True)
+    if args.app_only:
+        return
+
+    dmg = REPO / "out" / DMG_NAME
+    build_dmg(app, dmg)
+    if args.sign_identity:
+        sign(dmg, args.sign_identity)
+    if args.notary_profile:
+        run(["/usr/bin/xcrun", "notarytool", "submit", dmg, "--keychain-profile", args.notary_profile, "--wait"], timeout=7200)
+        run(["/usr/bin/xcrun", "stapler", "staple", dmg], timeout=300)
+    check_dmg(dmg, base_zip, version)
+    print(f"[mac] DMG ready: {dmg} ({dmg.stat().st_size:,} B)", flush=True)
+
+
+if __name__ == "__main__":
+    main()

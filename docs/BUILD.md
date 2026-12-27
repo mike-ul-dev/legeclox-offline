@@ -1,6 +1,6 @@
 # 建置與發版指南
 
-本文件說明如何從原始碼建置 Windows x64 與 Android ARM64 發行產物。所有建置腳本皆透過環境變數與 `PATH` 解析工具位置，不包含固定本機路徑。
+本文件說明如何從原始碼建置 Windows x64、Android ARM64 與 macOS（Apple Silicon）發行產物。所有建置腳本皆透過環境變數與 `PATH` 解析工具位置，不包含固定本機路徑。
 
 ## 必要環境變數
 
@@ -21,6 +21,7 @@
 | `LEGECLO_APKTOOL_JAR` | `apktool.jar` 路徑 | 建置 APK 時 |
 | `LEGECLO_GRADLE_BAT` | Windows `gradle.bat` 路徑 | 從 WSL 呼叫 Gradle 建置控制台時 |
 | `LEGECLO_WIN_JAVA_HOME` | Windows JDK 17/21/23 目錄 | 從 WSL 呼叫 Gradle 建置控制台時 |
+| `LEGECLO_RELEASE_REPO` | 發佈基底檔的 GitHub repo，格式為 `owner/name` | 在 fork 的 CI 上建置 macOS App，或 git remote 沒有指向該 repo 時 |
 
 Windows 原生編譯另外需要 MSYS2 UCRT64 工具鏈（預設 `C:\msys64\ucrt64\bin`，可透過 `LEGECLO_MSYS2_BIN` 覆寫）與 Inno Setup 6。
 
@@ -29,6 +30,10 @@ Windows 原生編譯另外需要 MSYS2 UCRT64 工具鏈（預設 `C:\msys64\ucrt
 ```bash
 go vet ./offline_core/...
 go test -race ./offline_core/...
+
+# 在 Mac 上修改啟動器時另外執行
+go vet ./cmd/win_launcher
+go test -race ./cmd/win_launcher
 ```
 
 ## 建置資料層
@@ -81,6 +86,43 @@ python3 tools/build_apk.py --release-version 6.0.5 --version-code 186005
 
 - `out/legeclo-arm64.apk`：標準版
 - `out/legeclo-offline-arm64.apk`：共存版
+
+## 建置 macOS App
+
+需要 Apple Silicon Mac、macOS 27 以上、Go 與 Xcode Command Line Tools，不需要 `LEGECLO_ARCHIVE_DIR`：
+
+```bash
+xcode-select --install
+python3 tools/build_macos.py
+```
+
+腳本會下載 v6.0.5 的 Windows 免安裝版 ZIP 並驗證雜湊，從中取得遊戲檔案與資料，再加入由本專案編譯的 Mac 啟動器與最新的控制台文字。最後會自動檢查 DMG 的簽章與內容，並確認沒有夾帶本機路徑。
+
+產物位於 `out/`：
+
+- `out/macos_v6.0.5/Legend Clover X Offline.app`：可直接執行的 App
+- `out/legeclo-macos-arm64.dmg`：安裝用映像檔，安裝步驟請見 [macOS 版使用說明](MACOS.md)
+
+### 基底檔的下載來源
+
+腳本不固定 repo 名稱，而是依序參考 `LEGECLO_RELEASE_REPO`、GitHub Actions 提供的 `GITHUB_REPOSITORY`，以及 git 的 `upstream` 與 `origin` remote。Fork 不會帶有原 repo 的發行檔，因此在 fork 的 CI 上需要指定 `LEGECLO_RELEASE_REPO`。
+
+也可以事先將檔案放到 `out/release_base/v6.0.5/legeclo-win64-portable.zip`，腳本便不會下載。
+
+### 維護注意事項
+
+- `version.dll` 沿用基底版本。修改 Hook 原始碼後，App 不會包含這些變更，建置時會顯示警告。
+- 基底換成新版時，需一併更新 `tools/release_base.py` 的版號、檔案大小與 SHA-256。
+- 更換 Mach9 版本前，請先以新版實際執行遊戲，再更新 `cmd/win_launcher/mac_wine_darwin.go` 開頭的常數。玩家更新 App 後會自動重新下載 Mach9。
+
+### 簽章與公證
+
+預設使用 ad-hoc 簽章，玩家首次開啟時需要手動放行。具備 Apple Developer 帳號時，可改用正式簽章並送交 Apple 公證：
+
+```bash
+xcrun notarytool store-credentials legeclo
+python3 tools/build_macos.py --sign-identity "Developer ID Application: …" --notary-profile legeclo
+```
 
 ## 發行驗證與雜湊產出
 
