@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	offlinecore "legeclox_offline/offline_core"
 )
 
 // fakeWine stands in for Mach9: it records its calls and keeps the "game" running until it is stopped.
@@ -168,6 +170,36 @@ func TestMacLaunchFailsWithoutTicketWhenWineIsBroken(t *testing.T) {
 	_ = os.Remove(w.wine())
 	if _, _, _, err := w.launch(exe, nil, ticket); err == nil {
 		t.Fatal("expected an error without a runtime")
+	}
+}
+
+func TestMacWindowOnlyHidesWhileGameStarts(t *testing.T) {
+	w, exe := newFakeWineHost(t)
+	writeTestFile(t, w.testFile("polite"), "")
+	var opts offlinecore.Options
+	configureHost(&opts, filepath.Dir(exe))
+	if legecloGoKeepRunning() != 0 {
+		t.Fatal("closing the window must end an idle launcher")
+	}
+	pid, wait, stop, err := opts.LaunchHostFn(exe, nil, func() []string {
+		if legecloGoKeepRunning() == 0 {
+			t.Error("closing the window while the game starts would end the launcher")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if launching.Load() {
+		t.Error("still marked as starting after the game has started")
+	}
+	waitForGame(t, w, pid)
+	_ = stop()
+	wait()
+
+	_ = os.Remove(w.wine())
+	if _, _, _, err := opts.LaunchHostFn(exe, nil, nil); err == nil || launching.Load() {
+		t.Fatalf("err = %v, launching = %v after a failed start", err, launching.Load())
 	}
 }
 

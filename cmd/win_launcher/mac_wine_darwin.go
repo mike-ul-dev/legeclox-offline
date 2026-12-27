@@ -18,7 +18,7 @@ import (
 )
 
 // Mach9 is a relocatable Wine build for Apple Silicon with Direct3D 11 on Metal: https://github.com/athei/mach9
-// Test a new version with the game before changing these values; a new hash makes every user download it again.
+// Test a new version with the game before changing these values. Every user downloads it again after an update.
 const (
 	mach9Version = "v0.9.0"
 	mach9File    = "wine-v0.9.0-macos-arm64.tar.xz"
@@ -51,9 +51,17 @@ func newWineHost(gameRoot string) *wineHost {
 func configureHost(opts *offlinecore.Options, gameRoot string) {
 	w := newWineHost(gameRoot)
 	opts.HostOptions = offlinecore.HostOptions{
-		LaunchHostFn: w.launch,
-		HookPathFn:   winePath,
-		KeepHostPID:  true,
+		LaunchHostFn: func(exe string, gameArgs []string, ticketEnv func() []string) (int, func(), func() error, error) {
+			launching.Store(true)
+			defer launching.Store(false)
+			pid, wait, stop, err := w.launch(exe, gameArgs, ticketEnv)
+			if u := activeUI.Load(); err != nil && u != nil {
+				u.Focus() // the page shows the error, but its window may have been closed in the meantime
+			}
+			return pid, wait, stop, err
+		},
+		HookPathFn:  winePath,
+		KeepHostPID: true,
 		HostPacks: []offlinecore.HostPack{{
 			Meta: offlinecore.LcpackMeta{
 				ID:     "macos-mach9",

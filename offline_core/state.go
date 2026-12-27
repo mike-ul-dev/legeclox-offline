@@ -1252,7 +1252,7 @@ func (gs *GameState) hasUnifiedBaseAssets() bool {
 // platform root manifest, exclusive banners, and a non-empty AssetsRoot/common directory.
 func (gs *GameState) IsFullAssetsReady() bool {
 	if gs.hasLegacyBaseAssets() {
-		return gs.Packs == nil || gs.Packs.hostPacksInstalled()
+		return gs.hostPacksInstalled()
 	}
 	return gs.Packs != nil &&
 		gs.Packs.IsAllPacksInstalled() &&

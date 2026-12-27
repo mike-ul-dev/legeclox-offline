@@ -295,7 +295,7 @@ func (pm *PackManager) effectiveReleaseBaseURL() string {
 
 func (pm *PackManager) isPackInstalledLocked(p LcpackMeta, legacyReady bool) bool {
 	if hp := pm.gs.hostPack(p.ID); hp != nil {
-		return pm.isHostPackInstalledLocked(hp)
+		return hp.Installed()
 	}
 	if rec, ok := pm.installed[p.ID]; ok {
 		if strings.TrimSpace(p.SHA256) != "" && strings.EqualFold(rec.SHA256, p.SHA256) {

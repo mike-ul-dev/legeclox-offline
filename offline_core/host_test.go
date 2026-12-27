@@ -250,24 +250,28 @@ func TestHostPackDownloadVerifyInstall(t *testing.T) {
 	}
 
 	fx.served.Store(&fx.payload)
-	if st := fx.download(t); st.State != "done" || fx.installs.Load() != 1 || !pm.IsAllPacksInstalled() || !pm.hostPacksInstalled() {
+	if st := fx.download(t); st.State != "done" || fx.installs.Load() != 1 || !pm.IsAllPacksInstalled() || !fx.gs.hostPacksInstalled() {
 		t.Fatalf("install: state=%s error=%q installs=%d", st.State, st.Error, fx.installs.Load())
 	}
 
-	// The state survives a restart, but deleted files or a new runtime version need a new download.
-	restarted := NewPackManager(fx.gs)
-	restarted.SetManifest(LcpackManifest{Version: 1})
-	if !restarted.IsAllPacksInstalled() {
-		t.Fatal("installed state was not restored")
-	}
 	fx.installed.Store(false)
-	if pm.IsAllPacksInstalled() {
-		t.Fatal("a missing runtime must not count as installed")
+	if pm.IsAllPacksInstalled() || fx.gs.hostPacksInstalled() {
+		t.Fatal("a deleted runtime must not count as installed")
 	}
-	fx.installed.Store(true)
-	fx.gs.host.HostPacks[0].Meta.SHA256 = strings.Repeat("0", 64)
-	if pm.hostPacksInstalled() {
-		t.Fatal("a runtime with another hash must be downloaded again")
+	if st := fx.download(t); st.State != "done" || fx.installs.Load() != 2 {
+		t.Fatalf("a deleted runtime was not installed again: state=%s installs=%d", st.State, fx.installs.Load())
+	}
+}
+
+func TestHostPackCancelWhileInstallingKeepsRuntime(t *testing.T) {
+	fx := newHostPackFixture(t)
+	install := fx.gs.host.HostPacks[0].Install
+	fx.gs.host.HostPacks[0].Install = func(archive string, progress func(int64)) error {
+		fx.gs.Packs.CancelDownload()
+		return install(archive, progress)
+	}
+	if st := fx.download(t); st.State != "cancelled" || st.InstalledPacks != 1 || !fx.gs.Packs.IsAllPacksInstalled() {
+		t.Fatalf("state=%s installed=%d; the finished installation was lost", st.State, st.InstalledPacks)
 	}
 }
 

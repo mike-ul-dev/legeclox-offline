@@ -7,6 +7,7 @@
 #include "mac_window_darwin.h"
 
 static NSString *const kAppName = @"Legend Clover X Offline";
+static NSString *const kDownloadName = @"download";
 
 // Menu titles in the order Traditional Chinese, Japanese, English. AppKit translates its own panels but not these.
 static NSString *menuTitle(NSString *key, NSString *lang) {
@@ -54,7 +55,7 @@ static BOOL activateProcess(pid_t pid) {
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) WKWebView *web;
 @property(nonatomic, strong) NSTimer *handoff;
-@property(nonatomic, strong) NSMapTable<WKDownload *, NSArray<NSURL *> *> *downloads; // temporary file, final file
+@property(nonatomic, strong) NSMapTable<WKDownload *, NSArray<NSURL *> *> *downloads; // temporary folder, final file
 @end
 
 @implementation LegecloLauncher
@@ -85,7 +86,7 @@ static BOOL activateProcess(pid_t pid) {
         legecloGoStopGame();
         return NSTerminateNow;
     }
-    if (legecloGoGameRunning()) {
+    if (legecloGoKeepRunning()) {
         [self.window orderOut:nil];
     } else {
         [self stopRunLoop];
@@ -202,7 +203,7 @@ static BOOL activateProcess(pid_t pid) {
 }
 
 - (BOOL)windowShouldClose:(NSWindow *)window {
-    if (legecloGoGameRunning()) {
+    if (legecloGoKeepRunning()) {
         [window orderOut:nil];
     } else {
         [self stopRunLoop];
@@ -308,25 +309,39 @@ static BOOL activateProcess(pid_t pid) {
                           done(nil);
                           return;
                       }
-                      // Replace an existing file only once the new one is complete.
-                      NSString *unique = [@"legeclo-" stringByAppendingString:NSUUID.UUID.UUIDString];
-                      NSURL *temporary = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:unique]];
-                      [self.downloads setObject:@[ temporary, panel.URL ] forKey:download];
-                      done(temporary);
+                      // Replace an existing file only once the new one is complete. That needs a temporary folder on
+                      // the same volume, which can be an external disk.
+                      NSError *error = nil;
+                      NSURL *folder = [NSFileManager.defaultManager URLForDirectory:NSItemReplacementDirectory
+                                                                           inDomain:NSUserDomainMask
+                                                                  appropriateForURL:panel.URL
+                                                                             create:YES
+                                                                              error:&error];
+                      if (folder == nil) {
+                          done(nil);
+                          [self presentError:error];
+                          return;
+                      }
+                      [self.downloads setObject:@[ folder, panel.URL ] forKey:download];
+                      done([folder URLByAppendingPathComponent:kDownloadName]);
                   }];
 }
 
 - (void)downloadDidFinish:(WKDownload *)download {
     NSArray<NSURL *> *files = [self.downloads objectForKey:download];
     [self.downloads removeObjectForKey:download];
+    if (files == nil) {
+        return;
+    }
     NSError *error = nil;
-    if (files != nil && ![NSFileManager.defaultManager replaceItemAtURL:files[1]
-                                                          withItemAtURL:files[0]
-                                                         backupItemName:nil
-                                                                options:0
-                                                       resultingItemURL:nil
-                                                                  error:&error]) {
-        [NSFileManager.defaultManager removeItemAtURL:files[0] error:nil];
+    BOOL saved = [NSFileManager.defaultManager replaceItemAtURL:files[1]
+                                                  withItemAtURL:[files[0] URLByAppendingPathComponent:kDownloadName]
+                                                 backupItemName:nil
+                                                        options:0
+                                               resultingItemURL:nil
+                                                          error:&error];
+    [NSFileManager.defaultManager removeItemAtURL:files[0] error:nil];
+    if (!saved) {
         [self presentError:error];
     }
 }

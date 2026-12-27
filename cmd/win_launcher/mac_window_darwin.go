@@ -45,6 +45,9 @@ type launcherUI struct {
 // activeUI is what the AppKit callbacks below act on.
 var activeUI atomic.Pointer[launcherUI]
 
+// launching is set while the game is being started, which takes a while when Wine has to be set up first.
+var launching atomic.Bool
+
 func newLauncherUI() *launcherUI {
 	return &launcherUI{quitCh: make(chan struct{})}
 }
@@ -127,6 +130,16 @@ func legecloGoGameRunning() C.int {
 		return 1
 	}
 	return 0
+}
+
+// legecloGoKeepRunning reports whether closing the window must only hide it, because the game needs this process.
+//
+//export legecloGoKeepRunning
+func legecloGoKeepRunning() C.int {
+	if launching.Load() {
+		return 1
+	}
+	return legecloGoGameRunning()
 }
 
 //export legecloGoStopGame

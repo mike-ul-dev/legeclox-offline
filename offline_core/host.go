@@ -1,7 +1,5 @@
 package offlinecore
 
-import "strings"
-
 // HostOptions lets a desktop launcher run the Windows game through another runtime, such as Wine on macOS.
 // Every field is optional; the zero value keeps the Windows and Android behaviour.
 type HostOptions struct {
@@ -23,7 +21,7 @@ type HostPack struct {
 	URL  string
 	// Install unpacks the verified archive, which is deleted afterwards, and reports its progress in bytes.
 	Install func(archive string, progress func(n int64)) error
-	// Installed reports whether the unpacked files are still in place. It is called often and must be fast.
+	// Installed reports whether this version is completely installed. It is called often and must be fast.
 	Installed func() bool
 }
 
@@ -64,16 +62,9 @@ func (gs *GameState) withHostPacks(packs []LcpackMeta) []LcpackMeta {
 	return out
 }
 
-func (pm *PackManager) isHostPackInstalledLocked(hp *HostPack) bool {
-	rec, ok := pm.installed[hp.Meta.ID]
-	return ok && strings.EqualFold(rec.SHA256, hp.Meta.SHA256) && (hp.Installed == nil || hp.Installed())
-}
-
-func (pm *PackManager) hostPacksInstalled() bool {
-	pm.mu.RLock()
-	defer pm.mu.RUnlock()
-	for i := range pm.gs.host.HostPacks {
-		if !pm.isHostPackInstalledLocked(&pm.gs.host.HostPacks[i]) {
+func (gs *GameState) hostPacksInstalled() bool {
+	for _, hp := range gs.host.HostPacks {
+		if !hp.Installed() {
 			return false
 		}
 	}
