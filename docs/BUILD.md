@@ -96,7 +96,7 @@ xcode-select --install
 python3 tools/build_macos.py
 ```
 
-腳本會下載 v6.0.5 的 Windows 免安裝版 ZIP 並驗證雜湊，從中取得遊戲檔案與資料，再加入由本專案編譯的 Mac 啟動器與最新的控制台文字。最後會自動檢查 DMG 的簽章與內容，並確認沒有夾帶本機路徑。
+腳本會下載 v6.0.5 的 Windows 免安裝版 ZIP 並驗證雜湊，從中取得遊戲檔案與資料，再加入由本專案編譯的 Mac 啟動器、最新的控制台文字，以及[維護注意事項](#維護注意事項)列出的資料修正。最後會自動檢查 DMG 的簽章與內容，並確認沒有夾帶本機路徑。
 
 產物位於 `out/`：
 
@@ -111,8 +111,9 @@ python3 tools/build_macos.py
 
 ### 維護注意事項
 
-- `version.dll` 沿用基底版本。修改 Hook 原始碼後，App 不會包含這些變更，建置時會顯示警告。
-- 基底換成新版時，需一併更新 `tools/release_base.py` 的版號、檔案大小與 SHA-256。
+- `version.dll` 與遊戲資料沿用基底版本。修改 Hook 或資料層腳本後，App 不會包含這些變更，建置時會列出改過的檔案。比對時需要 `v6.0.5` 標籤，淺層 clone 請先執行 `git fetch origin tag v6.0.5`。
+- 小幅的資料變更可以寫進 `tools/release_base.py` 的 `core_data_changes()`，直接套用到基底資料，再將對應腳本的 SHA-256 記到 `COVERED_SCRIPTS`，建置時就不會再列出該腳本。目前只套用一項：全滿存檔的霸者之塔由 100 層改為 80 層。
+- 基底換成新版時，需一併更新 `tools/release_base.py` 的版號、檔案大小與 SHA-256，並移除新版已經包含的資料變更。
 - 更換 Mach9 版本前，請先以新版實際執行遊戲，再更新 `cmd/win_launcher/mac_wine_darwin.go` 開頭的常數。玩家更新 App 後會自動重新下載 Mach9。
 
 ### 簽章與公證

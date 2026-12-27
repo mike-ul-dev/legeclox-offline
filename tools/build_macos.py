@@ -33,6 +33,20 @@ DMG_NAME = "legeclo-macos-arm64.dmg"
 # Must not be shipped: the hook would start this Windows launcher inside Wine.
 WINDOWS_LAUNCHER = "offline/LegecloOffline.exe"
 
+# The hook and the scripts that generate the game data. Their results come from the base release.
+BASE_ONLY_SOURCES = [
+    "windows_hook",
+    "hook_common",
+    "tools/build_asset_union.py",
+    "tools/build_lcpacks.py",
+    "tools/build_localized_metadata.py",
+    "tools/build_localized_unity3d.py",
+    "tools/build_master_i18n.py",
+    "tools/build_server_seed.py",
+    "tools/build_winr_overlay.py",
+    "tools/patch_unity_fonts.py",
+]
+
 
 def source_version() -> str:
     """Return the version in the Go source, which has to match the base release the data comes from."""
@@ -48,13 +62,15 @@ def source_version() -> str:
     return m.group(1)
 
 
-def warn_if_hook_changed():
-    """The app ships the version.dll of the base release, so later changes to the hook would be missing."""
-    cmd = ["git", "-C", str(REPO), "diff", "--quiet", f"v{release_base.BASE_VERSION}", "--", "windows_hook", "hook_common"]
-    res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
-    if res.returncode == 1:  # other codes mean that the tag is not available, as in a shallow clone
-        print(f"[mac] WARNING: the hook source differs from v{release_base.BASE_VERSION}; the app does not contain "
-              "these changes", flush=True)
+def warn_about_base_only_changes():
+    """Name the changes that reach the app only with the next base release."""
+    cmd = ["git", "-C", str(REPO), "diff", "--name-only", f"v{release_base.BASE_VERSION}", "--", *BASE_ONLY_SOURCES]
+    # Without the tag, as in a shallow clone, git fails and prints nothing to stdout.
+    res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False)
+    changed = [path for path in res.stdout.split() if not release_base.is_covered(path)]
+    if changed:
+        print(f"[mac] WARNING: changed since v{release_base.BASE_VERSION}, but the app still contains the old result: "
+              f"{', '.join(changed)}", flush=True)
 
 
 def build_launcher(out_bin: Path):
@@ -206,10 +222,13 @@ def _check_app(app: Path, base_zip: Path, version: str) -> int:
     for rel, path in actual.items():
         if rel != release_base.CORE_DATA_ENTRY:
             _check(zlib.crc32(path.read_bytes()) == expected[rel], f"modified game file {rel}")
-    with zipfile.ZipFile(actual[release_base.CORE_DATA_ENTRY]) as core:
+    with zipfile.ZipFile(actual[release_base.CORE_DATA_ENTRY]) as core, release_base.open_core_data(base_zip) as base:
         _check(core.testzip() is None, "damaged core_data.zip")
-        for name, content in release_base.repo_locales().items():
-            _check(core.read(name) == content, f"outdated {name} in core_data.zip")
+        _check(core.namelist() == base.namelist(), "core_data.zip has other entries than the base release")
+        changes = release_base.core_data_changes(base)
+        for info in base.infolist():
+            crc = zlib.crc32(changes[info.filename]) if info.filename in changes else info.CRC
+            _check(core.getinfo(info.filename).CRC == crc, f"outdated {info.filename} in core_data.zip")
     return len(actual)
 
 
@@ -226,7 +245,7 @@ def check_dmg(dmg: Path, base_zip: Path, version: str):
         finally:
             eject = ["/usr/sbin/diskutil", "eject", mnt]
             subprocess.run(eject, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=120, check=False)
-    print(f"[mac] Checked {dmg.name}: signature, launcher, console texts and {count} game files are correct", flush=True)
+    print(f"[mac] Checked {dmg.name}: signature, launcher, core data and {count} game files are correct", flush=True)
 
 
 def main():
@@ -241,7 +260,7 @@ def main():
         ap.error("--notary-profile needs --sign-identity and a DMG")
 
     version = source_version()
-    warn_if_hook_changed()
+    warn_about_base_only_changes()
     base_zip = release_base.fetch_windows_zip()
     app = REPO / "out" / f"macos_v{version}" / f"{APP_NAME}.app"
     build_app(app, base_zip, version)

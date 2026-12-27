@@ -29,6 +29,13 @@ WINDOWS_ZIP_SHA256 = "089f29bdfc806eb356de6769bcf73bc60f04a8abe8aac40f69af7fe980
 
 LOCALES = ("ja", "zh-TW", "en", "zh-CN")
 CORE_DATA_ENTRY = "offline/core_data.zip"
+SEED_ENTRY = "offline_seed/full_max_user_data.json"
+
+# Data scripts whose changes since the base release are applied to its data by core_data_changes(). The SHA-256
+# identifies the covered version of the script, so that the build reports any further change.
+COVERED_SCRIPTS = {
+    "tools/build_server_seed.py": "4572d88253b4d5d3812377490d7b38685ae1531eb1fdd5563ae473ba8e5015cc",
+}
 
 
 def release_repo() -> str:
@@ -118,29 +125,46 @@ def extract_game(base_zip: Path, out_dir: Path, skip: set[str]):
     print(f"[base] Unpacked {len(files)} files of v{BASE_VERSION}", flush=True)
 
 
-def repo_locales() -> dict[str, bytes]:
-    """The console texts of this repository, by their path inside core_data.zip."""
-    return {
+def is_covered(script: str) -> bool:
+    """Whether core_data_changes() applies everything that changed in this data script."""
+    path = REPO / script
+    return path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == COVERED_SCRIPTS.get(script)
+
+
+def open_core_data(base_zip: Path) -> zipfile.ZipFile:
+    """Open the core_data.zip of the base release."""
+    with zipfile.ZipFile(base_zip) as zf:
+        # Read it into memory first: seeking inside a compressed entry would decompress it again and again.
+        return zipfile.ZipFile(io.BytesIO(zf.read(list_files(zf)[CORE_DATA_ENTRY])))
+
+
+def core_data_changes(base: zipfile.ZipFile) -> dict[str, bytes]:
+    """Return the entries of the base release's core_data.zip that this repository changes, with their new content."""
+    changes = {
         f"offline_locales/{lang}/console.json": (REPO / "locales" / lang / "console.json").read_bytes()
         for lang in LOCALES
     }
+    # The tower has 80 floors, but v6.0.5 starts the maxed account with 100.
+    seed = base.read(SEED_ENTRY)
+    old, new = b'"HighestFloor":100,', b'"HighestFloor":80,'
+    if seed.count(old) != 1:
+        raise RuntimeError(f"{SEED_ENTRY} has no tower with 100 floors. Remove this change if the base is already correct.")
+    changes[SEED_ENTRY] = seed.replace(old, new)
+    return changes
 
 
 def write_core_data(base_zip: Path, out_zip: Path):
-    """Copy core_data.zip from the base release with its console texts replaced by those of this repository."""
-    replace = repo_locales()
-    with zipfile.ZipFile(base_zip) as zf:
-        # Read it into memory first: seeking inside a compressed entry would decompress it again and again.
-        raw = zf.read(list_files(zf)[CORE_DATA_ENTRY])
+    """Write the core_data.zip of the base release with the changes of this repository."""
     out_zip.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(io.BytesIO(raw)) as src, zipfile.ZipFile(out_zip, "w") as dst:
-        missing = set(replace) - set(src.namelist())
+    with open_core_data(base_zip) as src, zipfile.ZipFile(out_zip, "w") as dst:
+        changes = core_data_changes(src)
+        missing = set(changes) - set(src.namelist())
         if missing:
             raise RuntimeError(f"core_data.zip has no entry to replace: {sorted(missing)}")
         for info in src.infolist():
             copy = zipfile.ZipInfo(info.filename, info.date_time)
             copy.compress_type = info.compress_type
             copy.external_attr = info.external_attr
-            data = replace[info.filename] if info.filename in replace else src.read(info)
+            data = changes[info.filename] if info.filename in changes else src.read(info)
             dst.writestr(copy, data, compresslevel=6)
-    print(f"[base] Wrote {out_zip.name} with the console texts of this repository", flush=True)
+    print(f"[base] Wrote {out_zip.name} with {len(changes)} entries changed by this repository", flush=True)
