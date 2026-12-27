@@ -140,7 +140,7 @@ func bindLocalListener(preferredPort int) (net.Listener, int, error) {
 
 func main() {
 	exePath, _ := os.Executable()
-	gameRoot, offlineDir := resolveLayoutDirs(exePath)
+	gameRoot, offlineDir := resolveHostDirs(exePath)
 
 	port := flag.Int("port", 18590, "Local HTTP server port")
 	baseDir := flag.String("data", "", "Offline core data root (dir or core_data.zip)")
@@ -158,6 +158,10 @@ func main() {
 	}
 	if releaseMutex != nil {
 		defer releaseMutex()
+	}
+	if err := installHostFiles(exePath, gameRoot); err != nil {
+		reportStartupError(err)
+		os.Exit(1)
 	}
 
 	isPortable := false
@@ -202,7 +206,7 @@ func main() {
 	ui := newLauncherUI()
 
 	var gs *offlinecore.GameState
-	gs, err = offlinecore.NewGameState(offlinecore.Options{
+	opts := offlinecore.Options{
 		Platform:          "winr",
 		Port:              actualPort,
 		CoreDataSource:    *baseDir,
@@ -241,7 +245,9 @@ func main() {
 		OnShutdown: func() {
 			ui.RequestQuit()
 		},
-	})
+	}
+	configureHost(&opts, gameRoot)
+	gs, err = offlinecore.NewGameState(opts)
 	if err != nil {
 		_ = ln.Close()
 		log.Fatalf("init state failed: %v", err)
