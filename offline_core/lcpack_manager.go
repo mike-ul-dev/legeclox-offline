@@ -229,12 +229,11 @@ func (pm *PackManager) loadManifest() {
 	if err := json.Unmarshal(b, &m); err != nil {
 		return
 	}
-	pm.mu.Lock()
-	pm.manifest = m
-	pm.mu.Unlock()
+	pm.SetManifest(m)
 }
 
 func (pm *PackManager) SetManifest(m LcpackManifest) {
+	m.Packs = pm.gs.withHostPacks(m.Packs)
 	pm.mu.Lock()
 	pm.manifest = m
 	pm.mu.Unlock()
@@ -295,6 +294,9 @@ func (pm *PackManager) effectiveReleaseBaseURL() string {
 }
 
 func (pm *PackManager) isPackInstalledLocked(p LcpackMeta, legacyReady bool) bool {
+	if hp := pm.gs.hostPack(p.ID); hp != nil {
+		return pm.isHostPackInstalledLocked(hp)
+	}
 	if rec, ok := pm.installed[p.ID]; ok {
 		if strings.TrimSpace(p.SHA256) != "" && strings.EqualFold(rec.SHA256, p.SHA256) {
 			if p.ID == "common-core" && !isNonEmptyDir(filepath.Join(pm.gs.AssetsRoot, "common")) {
@@ -431,7 +433,7 @@ func (pm *PackManager) Status() PackDownloadSnapshot {
 		remainingBytes = 0
 	}
 
-	if legacy {
+	if legacy && ready {
 		installedPacks = totalPacks
 		installedBytes = overallTotal
 		overallDL = overallTotal
@@ -706,6 +708,10 @@ func (pm *PackManager) finishWith(runID uint64, st, errMsg string) {
 
 func (pm *PackManager) fetchAndInstallPack(ctx context.Context, runID uint64, baseURL, tmpDir string, p LcpackMeta) error {
 	url := strings.TrimRight(baseURL, "/") + "/" + p.File
+	hostPack := pm.gs.hostPack(p.ID)
+	if hostPack != nil {
+		url = hostPack.URL
+	}
 	if err := validateExternalURL(url); err != nil {
 		return fmt.Errorf("invalid asset download URL: %w", err)
 	}
@@ -744,11 +750,18 @@ func (pm *PackManager) fetchAndInstallPack(ctx context.Context, runID uint64, ba
 	pm.activeExtractBytes.Store(0)
 	pm.mu.Unlock()
 
-	count, err := UnpackLcpack(partPath, pm.gs.AssetsRoot, pm.gs.Platform, func(n int64) {
+	onProgress := func(n int64) {
 		if pm.isRunActive(runID) {
 			pm.activeExtractBytes.Add(n)
 		}
-	})
+	}
+	var count int
+	var err error
+	if hostPack != nil {
+		err = hostPack.Install(partPath, onProgress)
+	} else {
+		count, err = UnpackLcpack(partPath, pm.gs.AssetsRoot, pm.gs.Platform, onProgress)
+	}
 	if err != nil {
 		return err
 	}

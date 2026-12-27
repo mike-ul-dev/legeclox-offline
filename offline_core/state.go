@@ -186,7 +186,8 @@ type Options struct {
 	OnFocus           func()
 	OnFocusGame       func() bool
 	LaunchGameFn      func(exe string) (pid int, waitFn func(), killFn func() error, err error)
-	csrfToken         string
+	HostOptions
+	csrfToken string
 }
 
 type GameState struct {
@@ -214,6 +215,7 @@ type GameState struct {
 	OnFocus           func()
 	OnFocusGame       func() bool
 	LaunchGameFn      func(exe string) (pid int, waitFn func(), killFn func() error, err error)
+	host              HostOptions
 	csrfToken         string
 
 	launchTickets   map[string]time.Time
@@ -349,6 +351,7 @@ func NewGameState(opts Options) (*GameState, error) {
 		OnFocus:           opts.OnFocus,
 		OnFocusGame:       opts.OnFocusGame,
 		LaunchGameFn:      opts.LaunchGameFn,
+		host:              opts.HostOptions,
 		csrfToken:         csrfTok,
 		launchTickets:     map[string]time.Time{},
 		launchTicketTTL:   45 * time.Second,
@@ -856,10 +859,11 @@ func (gs *GameState) writeHookIniLocked() {
 		return
 	}
 	dataDir := gs.validDataDir()
+	hookPath := gs.host.hookPath
 	content := fmt.Sprintf(
 		"port=%d\nlang=%s\nhide_red_dots=%d\nskip_opening_movie=%d\nassets_root=%s\narchive_dir=%s\ndata_dir=%s\n",
 		gs.Port, gs.langKey(gs.Cfg.Language), boolToInt(gs.Cfg.HideRedDots),
-		boolToInt(gs.Cfg.SkipOpeningMovie), gs.AssetsRoot, gs.ArchiveDir, dataDir,
+		boolToInt(gs.Cfg.SkipOpeningMovie), hookPath(gs.AssetsRoot), hookPath(gs.ArchiveDir), hookPath(dataDir),
 	)
 	if err := writeAtomic(iniPath, []byte(content)); err != nil {
 		log.Printf("[offline_core] WARN writeHookIni(%s) failed: %v", iniPath, err)
@@ -945,7 +949,7 @@ func (gs *GameState) ConsumeLaunchTicket(token string, pid int) (bool, string) {
 	if !gs.IsFullAssetsReady() {
 		return false, "ASSETS_NOT_READY"
 	}
-	if pid > 0 {
+	if pid > 0 && !gs.host.KeepHostPID {
 		gs.gameProcMu.Lock()
 		gs.gamePID = pid
 		gs.gameProcMu.Unlock()
@@ -1248,7 +1252,7 @@ func (gs *GameState) hasUnifiedBaseAssets() bool {
 // platform root manifest, exclusive banners, and a non-empty AssetsRoot/common directory.
 func (gs *GameState) IsFullAssetsReady() bool {
 	if gs.hasLegacyBaseAssets() {
-		return true
+		return gs.Packs == nil || gs.Packs.hostPacksInstalled()
 	}
 	return gs.Packs != nil &&
 		gs.Packs.IsAllPacksInstalled() &&
@@ -1359,8 +1363,11 @@ func buildChildEnvWithLaunchTicket(base []string, token string, port int) []stri
 	return out
 }
 
+// gameLaunchArgs are the login arguments the DMM launcher would pass to legeclox_cl.exe.
+var gameLaunchArgs = []string{"/open_id=100001", "/pf_access_token=offline-token"}
+
 func defaultLaunchGameProcess(exe, token string, port int) (int, func(), func() error, error) {
-	cmd := exec.Command(exe, "/open_id=100001", "/pf_access_token=offline-token")
+	cmd := exec.Command(exe, gameLaunchArgs...)
 	cmd.Dir = filepath.Dir(exe)
 	cmd.Env = buildChildEnvWithLaunchTicket(os.Environ(), token, port)
 	if err := cmd.Start(); err != nil {
@@ -1403,6 +1410,9 @@ func (gs *GameState) LaunchOrRestartGame(restart bool) (pid int, restarted bool,
 	exe := gs.GameExe
 	port := gs.Port
 	launchFn := gs.LaunchGameFn
+	if gs.host.LaunchHostFn != nil {
+		launchFn = gs.launchOnHost
+	}
 	onStarted := gs.OnGameStarted
 	onExitedFallback := gs.OnGameExited
 	gs.mu.RUnlock()
@@ -1430,7 +1440,10 @@ func (gs *GameState) LaunchOrRestartGame(restart bool) (pid int, restarted bool,
 	gs.mu.Unlock()
 	gs.PurgeStaleCachedOverlayFiles("")
 
-	token := gs.IssueLaunchTicket()
+	token := ""
+	if gs.host.LaunchHostFn == nil {
+		token = gs.IssueLaunchTicket()
+	}
 	var (
 		newPID int
 		waitFn func()
