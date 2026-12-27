@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 import zlib
 from pathlib import Path
@@ -62,15 +63,23 @@ def source_version() -> str:
     return m.group(1)
 
 
+def _warn(text: str):
+    # GitHub Actions lists lines of this form on the summary page of the run.
+    prefix = "::warning::" if os.environ.get("GITHUB_ACTIONS") == "true" else "[mac] WARNING: "
+    print(prefix + text, flush=True)
+
+
 def warn_about_base_only_changes():
     """Name the changes that reach the app only with the next base release."""
-    cmd = ["git", "-C", str(REPO), "diff", "--name-only", f"v{release_base.BASE_VERSION}", "--", *BASE_ONLY_SOURCES]
-    # Without the tag, as in a shallow clone, git fails and prints nothing to stdout.
+    tag = f"v{release_base.BASE_VERSION}"
+    cmd = ["git", "-C", str(REPO), "diff", "--name-only", tag, "--", *BASE_ONLY_SOURCES]
     res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False)
+    if res.returncode != 0:  # for example in a shallow clone, which does not contain the tag
+        _warn(f"cannot list the changes since {tag} that the app does not contain: {res.stderr.strip()}")
+        return
     changed = [path for path in res.stdout.split() if not release_base.is_covered(path)]
     if changed:
-        print(f"[mac] WARNING: changed since v{release_base.BASE_VERSION}, but the app still contains the old result: "
-              f"{', '.join(changed)}", flush=True)
+        _warn(f"changed since {tag}, but the app still contains the old result: {', '.join(changed)}")
 
 
 def build_launcher(out_bin: Path):
@@ -162,15 +171,28 @@ def sign(path: Path, identity: str | None):
     run(["/usr/bin/codesign", "--force", "--sign", identity or "-", *options, path], timeout=600)
 
 
+def _diskutil(*args, timeout: int):
+    """Run diskutil, up to three times. It fails while the system is busy with a disk image, and at times never ends."""
+    for pause in (5, 15, None):
+        try:
+            return run(["/usr/sbin/diskutil", *args], timeout=timeout)
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            if pause is None:
+                raise
+            print(f"[mac] Trying again in {pause} s: {exc}", flush=True)
+            time.sleep(pause)
+
+
 def build_dmg(app: Path, dmg: Path):
     dmg.unlink(missing_ok=True)
     # A folder on the same volume lets APFS clone the app instead of copying it.
-    with tempfile.TemporaryDirectory(dir=app.parent, prefix=".dmg_") as staging:
-        os.chmod(staging, 0o755)  # becomes the root folder of the volume
-        run(["/bin/cp", "-Rc", app, staging])
-        os.symlink("/Applications", Path(staging) / "Applications")
-        create = ["/usr/sbin/diskutil", "image", "create", "from", "--format", "ULMO", "--volumeName", APP_NAME]
-        run([*create, staging, dmg], timeout=900)
+    with tempfile.TemporaryDirectory(dir=app.parent, prefix=".dmg_") as tmp:
+        root = Path(tmp) / APP_NAME  # becomes the root folder of the volume, which also takes its name
+        root.mkdir()
+        os.chmod(root, 0o755)
+        run(["/bin/cp", "-Rc", app, root])
+        os.symlink("/Applications", root / "Applications")
+        _diskutil("image", "create", "from", "--format", "ULMO", root, dmg, timeout=300)
 
 
 def _read_macho(data: bytes) -> tuple[bool, str, list[str]]:
@@ -235,16 +257,18 @@ def _check_app(app: Path, base_zip: Path, version: str) -> int:
 def check_dmg(dmg: Path, base_zip: Path, version: str):
     """Mount the finished DMG and compare its content with the sources."""
     with tempfile.TemporaryDirectory() as mnt:
-        attach = ["/usr/sbin/diskutil", "image", "attach", "--readOnly", "--nobrowse", "--mountPoint", mnt, str(dmg)]
-        subprocess.run(attach, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=120, check=True)
+        _diskutil("image", "attach", "--readOnly", "--nobrowse", "--mountPoint", mnt, dmg, timeout=120)
         try:
+            info = ["/usr/sbin/diskutil", "info", "-plist", mnt]
+            res = subprocess.run(info, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=True)
+            volume = plistlib.loads(res.stdout)["VolumeName"]
+            _check(volume == APP_NAME, f"unexpected volume name {volume!r}")
             root = Path(mnt)
             names = {p.name for p in root.iterdir() if not p.name.startswith(".")}
             _check(names == {f"{APP_NAME}.app", "Applications"}, f"unexpected content {sorted(names)}")
             count = _check_app(root / f"{APP_NAME}.app", base_zip, version)
         finally:
-            eject = ["/usr/sbin/diskutil", "eject", mnt]
-            subprocess.run(eject, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=120, check=False)
+            _diskutil("eject", mnt, timeout=120)
     print(f"[mac] Checked {dmg.name}: signature, launcher, core data and {count} game files are correct", flush=True)
 
 

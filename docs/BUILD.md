@@ -109,6 +109,25 @@ python3 tools/build_macos.py
 
 也可以事先將檔案放到 `out/release_base/v6.0.5/legeclo-win64-portable.zip`，腳本便不會下載。
 
+### 在 GitHub Actions 上建置
+
+`.github/workflows/macos.yml` 使用 macOS 27 的 runner：
+
+- 推送到 `main` 或對它開 PR 時，檢查並測試 Mac 啟動器。
+- 在 Actions 頁面選擇「macOS」並按「Run workflow」時，另外建置並檢查 DMG。完成後可從該次執行頁面的 Artifacts 下載，檔案保留 14 天。
+
+手動建置前請確認：
+
+- workflow 檔案已經在預設分支，否則不會出現「Run workflow」。
+- 同版號的 Windows 免安裝版已經發佈，而且 `tools/release_base.py` 已更新為該版本。
+- 使用 fork 時，已在 Actions 頁面啟用 workflow，並在 Settings → Secrets and variables → Actions → Variables 新增 `LEGECLO_RELEASE_REPO`。
+
+CI 無法確認遊戲能否執行。請先在 Mac 上安裝並實際遊玩，再將 DMG 加入發行版：
+
+```bash
+gh release upload v6.0.5 legeclo-macos-arm64.dmg
+```
+
 ### 維護注意事項
 
 - `version.dll` 與遊戲資料沿用基底版本。修改 Hook 或資料層腳本後，App 不會包含這些變更，建置時會列出改過的檔案。比對時需要 `v6.0.5` 標籤，淺層 clone 請先執行 `git fetch origin tag v6.0.5`。

@@ -1,0 +1,51 @@
+name: macOS
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  # Also builds the DMG. That needs the published Windows ZIP of the same version, so not every commit can be built.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  launcher-and-dmg:
+    # This image runs macOS 27, the oldest version the app supports.
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          # The build compares the sources with the tag of the base release.
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          # The app ships with the Go runtime, and the version in go.mod no longer gets security fixes.
+          go-version: stable
+
+      - name: Run go vet
+        run: go vet ./cmd/win_launcher
+
+      - name: Run launcher tests
+        run: go test -race ./cmd/win_launcher
+
+      - name: Build and check the DMG
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          # Needed in a fork, which has no releases of its own. Empty means this repository.
+          LEGECLO_RELEASE_REPO: ${{ vars.LEGECLO_RELEASE_REPO }}
+        run: python3 tools/build_macos.py
+
+      - name: Upload the DMG
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          path: out/legeclo-macos-arm64.dmg
+          archive: false
+          if-no-files-found: error
